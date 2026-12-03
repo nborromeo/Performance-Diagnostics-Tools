@@ -66,7 +66,12 @@ namespace NativeProfiler
         // {0} time limit in ms (0 = until the stop file appears), {1} Editor pid, {2} target pid.
         const string k_Script = @"$ErrorActionPreference = 'Continue'
 Set-Location -LiteralPath $PSScriptRoot
-function Mark([string]$name, $value) {{ [IO.File]::WriteAllText((Join-Path $PSScriptRoot $name), ""$value"") }}
+function Mark([string]$name, $value) {{
+    # Write then rename, so the Editor never reads a half-written marker.
+    $path = Join-Path $PSScriptRoot $name
+    [IO.File]::WriteAllText(""$path.tmp"", ""$value"")
+    Move-Item -LiteralPath ""$path.tmp"" -Destination $path -Force
+}}
 Mark 'script.pid' $PID
 $wpr = Join-Path $env:SystemRoot 'System32\wpr.exe'
 if (-not (Test-Path $wpr)) {{ 'wpr.exe not found (needs Windows 10 or later).' | Out-File record.log; Mark 'record.exit' 127; Mark 'done' 127; exit 1 }}

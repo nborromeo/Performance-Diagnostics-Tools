@@ -233,7 +233,9 @@ namespace NativeProfiler
 
             if (Phase == CapturePhase.Recording && File.Exists(Path.Combine(dir, "record.exit")))
             {
-                var code = ReadExitCode(Path.Combine(dir, "record.exit"));
+                // The script may still be writing the marker: an unreadable / empty file means "retry next poll".
+                if (!(ReadExitCode(Path.Combine(dir, "record.exit")) is int code))
+                    return;
                 if (!Backend.RecordSucceeded(dir, code))
                 {
                     Fail($"{Backend.ToolName} record failed (exit {code}):\n" + ReadTail(Path.Combine(dir, "record.log")));
@@ -245,7 +247,8 @@ namespace NativeProfiler
             var donePath = Path.Combine(dir, "done");
             if (File.Exists(donePath))
             {
-                var code = ReadExitCode(donePath);
+                if (!(ReadExitCode(donePath) is int code))
+                    return;
                 if (code != 0 || !Backend.IsCaptureReady(dir))
                 {
                     Fail($"{Backend.ToolName} failed to produce the trace (exit {code}):\n" + ReadTail(Path.Combine(dir, "export.log")) + ReadTail(Path.Combine(dir, "record.log")));
@@ -343,10 +346,12 @@ namespace NativeProfiler
             SetPhase(CapturePhase.Error);
         }
 
-        static int ReadExitCode(string path)
+        /// <summary>Exit code written by the capture script, or null while the marker is still being written (empty / locked).</summary>
+        static int? ReadExitCode(string path)
         {
-            try { return int.TryParse(File.ReadAllText(path).Trim(), out var v) ? v : -1; }
-            catch (IOException) { return -1; }
+            try { return int.TryParse(File.ReadAllText(path).Trim(), out var v) ? v : (int?)null; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
         static string ReadTail(string path, int maxChars = 2000)
