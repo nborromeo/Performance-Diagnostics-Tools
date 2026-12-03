@@ -52,13 +52,13 @@ A companion to Unity's built-in Import Activity window that groups reimported as
 
 ---
 
-## Native CPU Profiler (xctrace)
+## Native CPU Profiler (xctrace / ETW)
 
 <img width="960" height="454" alt="image" src="https://github.com/user-attachments/assets/399d34dd-ea80-4122-9e13-59030ce4aea0" />
 
-Records native CPU samples of the Editor or any other process with Apple's `xctrace` (Instruments' Time Profiler) and shows them as a mixed native + managed call tree, with Mono JIT frames resolved to C# method names from inside the Editor. Includes a timeline for range selection, top-down / bottom-up views, a managed-only filter, and folded-stack export for flame graphs. macOS only.
+Records native CPU samples of the Editor or any other process and shows them as a mixed native + managed call tree, with Mono JIT frames resolved to C# method names from inside the Editor. On macOS it drives Apple's `xctrace` (Instruments' Time Profiler); on Windows it records ETW kernel sampling with `wpr.exe` (one UAC prompt per capture) and symbolicates native frames from PDBs, downloading missing ones from the Unity and Microsoft symbol servers in parallel. Includes a per-frame chart with spike detection (Editor captures, and D3D players on Windows) for selecting one or several frames, a CPU timeline for range selection, top-down / bottom-up views, a managed-only filter, folded-stack export for flame graphs and an AI-ready Markdown report.
 
-**Open:** `Window > Analysis > Native CPU Profiler (xctrace)`
+**Open:** `Window > Analysis > Native CPU Profiler`
 
 📄 [Full documentation](docs/native-cpu-profiler.md)
 

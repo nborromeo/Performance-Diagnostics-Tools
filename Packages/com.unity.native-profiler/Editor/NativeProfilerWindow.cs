@@ -33,7 +33,10 @@ namespace NativeProfiler
         float[] m_Bins;
         int m_BinsThread = int.MinValue;
 
-        [MenuItem("Window/Analysis/Native CPU Profiler (xctrace)")]
+        [SerializeField] bool m_ShowFrames = true;
+        readonly FrameChart m_FrameChart = new FrameChart();
+
+        [MenuItem("Window/Analysis/Native CPU Profiler")]
         static void Open() => GetWindow<NativeProfilerWindow>("Native CPU Profiler").Show();
 
         void OnEnable()
@@ -47,6 +50,7 @@ namespace NativeProfiler
             m_SearchField = new SearchField();
             m_SearchField.downOrUpArrowKeyPressed += m_TreeView.SetFocusAndEnsureSelectedItem;
             CaptureSession.Changed += OnSessionChanged;
+            wantsMouseMove = true; // frame chart hover readout
             m_TreeDirty = true;
         }
 
@@ -68,7 +72,7 @@ namespace NativeProfiler
         {
             if (!CaptureSession.IsSupported)
             {
-                EditorGUILayout.HelpBox("This tool drives Apple's xctrace and only runs on the macOS Editor.", MessageType.Info);
+                EditorGUILayout.HelpBox("This tool drives Apple's xctrace on macOS and ETW (wpr.exe) on Windows: it isn't supported on this platform.", MessageType.Info);
                 return;
             }
 
@@ -83,6 +87,7 @@ namespace NativeProfiler
                 m_ShownData = data;
                 m_SelMin = m_SelMax = 0;
                 m_Bins = null;
+                m_FrameChart.ClearSelection();
                 if (m_ThreadSelection == -2 || m_ThreadSelection >= data.Threads.Count)
                     m_ThreadSelection = data.Threads.FindIndex(t => t.IsMain);
                 m_TreeDirty = true;
@@ -145,18 +150,21 @@ namespace NativeProfiler
                 {
                     if (EditorGUILayout.DropdownButton(new GUIContent("Captures"), FocusType.Passive, EditorStyles.toolbarDropDown, GUILayout.Width(75)))
                         ShowCapturesMenu();
-                    if (GUILayout.Button("Import .trace…", EditorStyles.toolbarButton))
+                    var ext = CaptureSession.Backend.TraceExtension;
+                    if (GUILayout.Button($"Import .{ext}…", EditorStyles.toolbarButton))
                     {
-                        var path = EditorUtility.OpenFilePanel("Import Instruments trace", "", "trace");
+                        var path = EditorUtility.OpenFilePanel($"Import {CaptureSession.Backend.ViewerName} trace", "", ext);
                         if (!string.IsNullOrEmpty(path))
                             CaptureSession.ImportTrace(path);
                     }
+                    if (CaptureSession.IsWindows && EditorGUILayout.DropdownButton(new GUIContent("Symbols"), FocusType.Passive, EditorStyles.toolbarDropDown, GUILayout.Width(65)))
+                        ShowSymbolsMenu();
                 }
 
                 var data = CaptureSession.Data;
                 using (new EditorGUI.DisabledScope(data == null))
                 {
-                    if (GUILayout.Button("Open in Instruments", EditorStyles.toolbarButton))
+                    if (GUILayout.Button($"Open in {CaptureSession.Backend.ViewerName}", EditorStyles.toolbarButton))
                         EditorUtility.OpenWithDefaultApp(data.TracePath);
                     if (GUILayout.Button("Export Folded…", EditorStyles.toolbarButton))
                         ExportFolded(data);
@@ -170,19 +178,34 @@ namespace NativeProfiler
         {
             switch (CaptureSession.Phase)
             {
+                case CapturePhase.Recording when CaptureSession.IsWaitingForRecorder:
+                    EditorGUILayout.HelpBox("Starting the recorder… ETW kernel sampling needs administrator rights: approve the Windows PowerShell UAC prompt.", MessageType.None);
+                    break;
                 case CapturePhase.Recording:
                     var elapsed = (DateTime.UtcNow - CaptureSession.RecordStartUtc).TotalSeconds;
                     var limit = m_Duration > 0 ? $" / {m_Duration:0.#}s" : "";
-                    EditorGUILayout.HelpBox($"Recording with xctrace… {elapsed:0.0}s{limit}. Domain reloads (e.g. entering Play Mode) are fine, the capture keeps going.", MessageType.None);
+                    EditorGUILayout.HelpBox($"Recording with {CaptureSession.Backend.ToolName}… {elapsed:0.0}s{limit}. Domain reloads (e.g. entering Play Mode) are fine, the capture keeps going.", MessageType.None);
                     break;
                 case CapturePhase.Exporting:
-                    EditorGUILayout.HelpBox("Exporting samples from the trace (xctrace export)…", MessageType.None);
+                    EditorGUILayout.HelpBox(CaptureSession.IsWindows
+                        ? "Stopping WPR and writing the trace (kernel rundown)…"
+                        : "Exporting samples from the trace (xctrace export)…", MessageType.None);
                     break;
                 case CapturePhase.Parsing:
-                    EditorGUILayout.HelpBox("Parsing samples and resolving managed frames…", MessageType.None);
+                    EditorGUILayout.HelpBox(CaptureSession.ParseStatus ?? "Parsing samples and resolving managed frames…", MessageType.None);
                     break;
                 case CapturePhase.Error:
                     EditorGUILayout.HelpBox(CaptureSession.Error, MessageType.Error);
+                    break;
+                case CapturePhase.Idle when CaptureSession.IsWindows:
+                    EditorGUILayout.HelpBox(
+                        "Samples a process with ETW (Windows Performance Recorder, kernel sampled profile) and shows native + managed call stacks.\n" +
+                        "• Recording needs administrator rights: expect one UAC prompt per capture.\n" +
+                        "• Native frames are resolved with PDBs (next to the binaries or downloaded from the Unity / Microsoft symbol servers, see Symbols).\n" +
+                        "• This Editor: Mono JIT frames are resolved to C# methods using the Editor's own Mono runtime.\n" +
+                        "• Other process: IL2CPP players are symbolicated from their PDBs; Mono players show JIT frames as addresses.\n" +
+                        "Tip: keep the Game view focused / Play Mode running while recording, an unfocused Editor throttles its update loop.",
+                        MessageType.Info);
                     break;
                 case CapturePhase.Idle:
                     EditorGUILayout.HelpBox(
@@ -224,6 +247,28 @@ namespace NativeProfiler
                 if (GUILayout.Button("Collapse", EditorStyles.toolbarButton, GUILayout.Width(60)))
                     m_TreeView.CollapseAll();
 
+                if (data.FrameCount > 0)
+                {
+                    GUILayout.Space(8);
+                    var showFrames = GUILayout.Toolbar(m_ShowFrames ? 0 : 1, new[] { "Frames", "CPU" }, EditorStyles.toolbarButton, GUILayout.Width(100)) == 0;
+                    if (showFrames != m_ShowFrames)
+                    {
+                        m_ShowFrames = showFrames;
+                        SetSelection(0, 0);
+                        m_FrameChart.ClearSelection();
+                    }
+                    if (m_ShowFrames)
+                    {
+                        using (new EditorGUI.DisabledScope(m_FrameChart.SpikeCount == 0))
+                        {
+                            if (GUILayout.Button(new GUIContent("◀ Spike", "Select the previous spike frame"), EditorStyles.toolbarButton, GUILayout.Width(55)) && m_FrameChart.SelectSpike(-1))
+                                SetSelection(m_FrameChart.SelectedRange.min, m_FrameChart.SelectedRange.max);
+                            if (GUILayout.Button(new GUIContent("Spike ▶", "Select the next spike frame"), EditorStyles.toolbarButton, GUILayout.Width(55)) && m_FrameChart.SelectSpike(1))
+                                SetSelection(m_FrameChart.SelectedRange.min, m_FrameChart.SelectedRange.max);
+                        }
+                    }
+                }
+
                 GUILayout.FlexibleSpace();
                 m_TreeView.searchString = m_SearchField.OnToolbarGUI(m_TreeView.searchString, GUILayout.MinWidth(150), GUILayout.MaxWidth(300));
             }
@@ -232,8 +277,32 @@ namespace NativeProfiler
         // -------------------------------------------------------------------------------------------
         // Timeline: per-bin CPU time of the selected thread(s); drag to restrict the call tree to a range.
 
+        void SetSelection(long min, long max)
+        {
+            m_SelMin = min;
+            m_SelMax = max;
+            m_TreeDirty = true;
+        }
+
         void DrawTimeline(ProfileData data)
         {
+            if (m_ShowFrames && data.FrameCount > 0)
+            {
+                var frameRect = GUILayoutUtility.GetRect(0, 10000, 90, 90);
+                frameRect.xMin += 2;
+                frameRect.xMax -= 2;
+                // Bars show the CPU of the shown thread; with "All threads", the main thread's (frames are main-thread paced).
+                var cpuThread = m_ThreadSelection >= 0 ? m_ThreadSelection : data.Threads.FindIndex(t => t.IsMain);
+                if (m_FrameChart.Draw(frameRect, data, cpuThread))
+                {
+                    var (min, max) = m_FrameChart.SelectedRange;
+                    SetSelection(min, max);
+                }
+                if (Event.current.type == EventType.MouseMove)
+                    Repaint();
+                return;
+            }
+
             var rect = GUILayoutUtility.GetRect(0, 10000, 46, 46);
             rect.xMin += 2;
             rect.xMax -= 2;
@@ -351,7 +420,7 @@ namespace NativeProfiler
         void ShowProcessMenu()
         {
             var menu = new GenericMenu();
-            foreach (var (pid, name) in CaptureSession.ListGuiProcesses())
+            foreach (var (pid, name) in CaptureSession.Backend.ListProcesses())
             {
                 var p = pid;
                 menu.AddItem(new GUIContent($"{name} ({pid})"), m_OtherTarget == p.ToString(), () => m_OtherTarget = p.ToString());
@@ -364,7 +433,7 @@ namespace NativeProfiler
             var menu = new GenericMenu();
             var root = CaptureSession.CapturesRoot;
             var dirs = Directory.Exists(root)
-                ? Directory.GetDirectories(root).Where(d => File.Exists(Path.Combine(d, "time-profile.xml"))).OrderByDescending(d => d).Take(30).ToList()
+                ? Directory.GetDirectories(root).Where(d => CaptureSession.Backend.IsCaptureReady(d)).OrderByDescending(d => d).Take(30).ToList()
                 : new List<string>();
             if (dirs.Count == 0)
                 menu.AddDisabledItem(new GUIContent("No captures yet"));
@@ -378,6 +447,27 @@ namespace NativeProfiler
             {
                 Directory.CreateDirectory(root);
                 EditorUtility.RevealInFinder(root);
+            });
+            menu.ShowAsContext();
+        }
+
+        /// <summary>Windows: PDB lookup preferences for native frames.</summary>
+        void ShowSymbolsMenu()
+        {
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent("Download missing PDBs from symbol servers"), CaptureSession.DownloadSymbols, () => CaptureSession.DownloadSymbols = !CaptureSession.DownloadSymbols);
+            foreach (var server in CaptureSession.SymbolServers.Split(';').Where(s => !string.IsNullOrWhiteSpace(s)))
+                menu.AddDisabledItem(new GUIContent("Servers/" + server.Replace("/", "∕")));
+            menu.AddItem(new GUIContent("Servers/Reset to Unity + Microsoft"), false, () => EditorPrefs.DeleteKey("NativeProfiler.SymbolServers"));
+            menu.AddSeparator("");
+            if (CaptureSession.Data != null && !CaptureSession.IsBusy)
+                menu.AddItem(new GUIContent("Re-symbolicate Current Capture"), false, CaptureSession.Resymbolicate);
+            else
+                menu.AddDisabledItem(new GUIContent("Re-symbolicate Current Capture"));
+            menu.AddItem(new GUIContent("Reveal Symbol Cache"), false, () =>
+            {
+                Directory.CreateDirectory(SymbolServer.CacheRoot);
+                EditorUtility.RevealInFinder(SymbolServer.CacheRoot);
             });
             menu.ShowAsContext();
         }

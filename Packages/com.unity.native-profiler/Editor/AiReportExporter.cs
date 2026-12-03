@@ -37,7 +37,7 @@ namespace NativeProfiler
             options.Inverted = false;
             var tree = CallTree.Build(data, options);
             var total = Math.Max(1, tree.TotalNs);
-            // Without a selection, start at the first sample: xctrace takes a moment to attach.
+            // Without a selection, start at the first sample: the recorder takes a moment to attach.
             var rangeMin = options.MaxTimeNs > 0 || data.Samples.Count == 0 ? options.MinTimeNs : data.Samples.Min(s => s.TimeNs);
             var rangeMax = options.MaxTimeNs > 0 ? options.MaxTimeNs : data.MaxTimeNs;
             var rangeNs = Math.Max(1, rangeMax - rangeMin);
@@ -46,6 +46,7 @@ namespace NativeProfiler
             WriteHeader(sb, data, options, threadLabel, tree, rangeMin, rangeMax);
             WriteThreads(sb, data, options, rangeNs);
             WriteTimeline(sb, data, options, rangeMin, rangeNs);
+            WriteFrames(sb, data, rangeMin, rangeMax);
 
             var stats = ComputeFunctionStats(data, options);
             WriteHotspots(sb, data, stats, total);
@@ -60,7 +61,7 @@ namespace NativeProfiler
         static void WriteHeader(StringBuilder sb, ProfileData data, CallTreeOptions o, string threadLabel, CallTree tree, long rangeMin, long rangeMax)
         {
             sb.Append("# Native CPU profile report\n\n");
-            sb.Append("This is a sampled CPU profile of a Unity process, recorded with Apple's xctrace (Instruments Time Profiler) and exported by the ")
+            sb.Append("This is a sampled CPU profile of a Unity process, recorded with ").Append(data.Recorder).Append(" and exported by the ")
               .Append("Unity Native CPU Profiler tool. Each sample is a full call stack (native engine/system frames plus managed C# frames resolved ")
               .Append("from Mono JIT code). Times are aggregated sample weights, so they approximate CPU time actually spent on each thread.\n\n");
             sb.Append("**Suggested analysis:** identify the main CPU bottlenecks, explain which Unity systems or user scripts they belong to, ")
@@ -144,6 +145,35 @@ namespace NativeProfiler
                   .Append(" | ").Append(F(100.0 * bins[i] / binNs, "0.0"))
                   .Append(" | ").Append(spike).Append(" |\n");
             }
+            sb.Append('\n');
+        }
+
+        /// <summary>Frame time statistics for the frames inside the time range, when the capture has frame boundaries.</summary>
+        static void WriteFrames(StringBuilder sb, ProfileData data, long rangeMin, long rangeMax)
+        {
+            var frames = new List<(int index, long start, long duration)>();
+            for (var i = 0; i < data.FrameCount; i++)
+            {
+                var start = data.FrameStartsNs[i];
+                var end = data.FrameStartsNs[i + 1];
+                if (start >= rangeMin && end <= rangeMax)
+                    frames.Add((i, start, end - start));
+            }
+            if (frames.Count == 0)
+                return;
+
+            var sorted = frames.Select(f => f.duration).OrderBy(d => d).ToList();
+            var median = sorted[sorted.Count / 2];
+            bool IsSpike(long d) => d > 2 * median && d > median + 5_000_000;
+            sb.Append("## Frames\n\n");
+            sb.Append("Frame boundaries come from ").Append(data.FrameSource).Append(". A spike is a frame longer than 2× the median and at least 5 ms over it.\n\n");
+            Kv(sb, "Frames in range", frames.Count.ToString(k_Inv));
+            Kv(sb, "Median / p95 / max", $"{Ms(median)} / {Ms(sorted[Math.Min(sorted.Count - 1, (int)(sorted.Count * 0.95))])} / {Ms(sorted[sorted.Count - 1])} ms");
+            Kv(sb, "Spikes", frames.Count(f => IsSpike(f.duration)).ToString(k_Inv));
+            sb.Append("\nLongest frames:\n\n| Frame | Start (s) | Duration ms | |\n|---:|---:|---:|---|\n");
+            foreach (var f in frames.OrderByDescending(f => f.duration).Take(15))
+                sb.Append("| ").Append(f.index).Append(" | ").Append(F(f.start / 1e9, "0.000")).Append(" | ").Append(Ms(f.duration))
+                  .Append(" | ").Append(IsSpike(f.duration) ? "spike" : "").Append(" |\n");
             sb.Append('\n');
         }
 

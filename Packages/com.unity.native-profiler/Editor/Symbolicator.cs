@@ -52,7 +52,7 @@ namespace NativeProfiler
                     if (byAddress.TryGetValue(f.Address.ToString("x"), out var e))
                         f.FunctionId = data.InternFunction(e.name, e.module, FunctionKind.Managed);
                 staleBeforeNs = cache.staleBeforeNs;
-                data.SymbolicationNote = "Managed frames resolved from symbols cache.";
+                data.SymbolicationNote = Join(data.SymbolicationNote, "Managed frames resolved from symbols cache.");
             }
             else if (CanResolveLive(data, out var reason))
             {
@@ -69,13 +69,13 @@ namespace NativeProfiler
                     cache.entries.Add(new Entry { address = f.Address.ToString("x"), name = name, module = module });
                 }
                 File.WriteAllText(cachePath, JsonUtility.ToJson(cache));
-                data.SymbolicationNote = staleBeforeNs > 0
+                data.SymbolicationNote = Join(data.SymbolicationNote, staleBeforeNs > 0
                     ? $"A domain reload happened {staleBeforeNs / 1e9:0.00}s into the capture: JIT frames before that point can't be resolved."
-                    : "Managed frames resolved live from the Mono runtime.";
+                    : "Managed frames resolved live from the Mono runtime.");
             }
-            else
+            else if (jitFrames.Count > 0)
             {
-                data.SymbolicationNote = reason;
+                data.SymbolicationNote = Join(data.SymbolicationNote, reason);
             }
 
             foreach (var f in jitFrames)
@@ -100,12 +100,15 @@ namespace NativeProfiler
             }
         }
 
+        /// <summary>The native symbolicator (ETW) may already have written a note: keep both.</summary>
+        static string Join(string a, string b) => string.IsNullOrEmpty(a) ? b : a + " " + b;
+
         static bool CanResolveLive(ProfileData data, out string reason)
         {
             reason = null;
             if (data.TargetPid != System.Diagnostics.Process.GetCurrentProcess().Id)
             {
-                reason = "Capture is from another process: managed (Mono JIT) frames can only be resolved for captures of this Editor. IL2CPP builds are fully symbolicated by xctrace.";
+                reason = "Capture is from another process: managed (Mono JIT) frames can only be resolved for captures of this Editor. IL2CPP builds are fully symbolicated as native code.";
                 return false;
             }
             if (!MonoSymbolResolver.IsAvailable)

@@ -1,9 +1,5 @@
 using System;
-using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading.Tasks;
 using UnityEditor;
 using UnityEngine;
@@ -22,22 +18,27 @@ namespace NativeProfiler
     }
 
     /// <summary>
-    /// Drives record -> export -> parse -> symbolicate. The xctrace work runs in a detached shell
-    /// script that leaves marker files behind, so a capture survives domain reloads (e.g. entering
-    /// Play Mode while recording): after the reload we just keep polling the capture directory.
+    /// Drives record -> export -> parse -> symbolicate through the platform's <see cref="ICaptureBackend"/>
+    /// (xctrace on macOS, ETW on Windows). The recorder runs in a detached script that leaves marker files behind,
+    /// so a capture survives domain reloads (e.g. entering Play Mode while recording): after the reload we just keep
+    /// polling the capture directory.
     /// </summary>
     [InitializeOnLoad]
     internal static class CaptureSession
     {
-        const string k_TimeProfileXPath = "/trace-toc/run[@number=\"1\"]/data/table[@schema=\"time-profile\"]";
         const string k_PhaseKey = "NativeProfiler.Phase";
         const string k_DirKey = "NativeProfiler.Dir";
         const string k_ShellPidKey = "NativeProfiler.ShellPid";
         const string k_RecordStartKey = "NativeProfiler.RecordStart";
         const string k_ErrorKey = "NativeProfiler.Error";
+        const string k_TargetIsEditorKey = "NativeProfiler.TargetIsEditor";
+        const string k_DownloadSymbolsPref = "NativeProfiler.DownloadSymbols";
+        const string k_SymbolServersPref = "NativeProfiler.SymbolServers";
 
         /// <summary>When the current scripting domain came to life. JIT addresses sampled before this point are dead.</summary>
         public static readonly DateTime DomainLoadedUtc;
+
+        public static readonly ICaptureBackend Backend;
 
         public static event Action Changed;
 
@@ -46,13 +47,19 @@ namespace NativeProfiler
         public static string Error { get; private set; }
         public static ProfileData Data { get; private set; }
         public static DateTime RecordStartUtc { get; private set; }
+        /// <summary>Background progress of the parse / symbolication phase (symbol downloads...).</summary>
+        public static string ParseStatus => s_ParseStatus;
 
         static Task<ProfileData> s_ParseTask;
+        static volatile string s_ParseStatus;
         static double s_NextPoll;
 
         static CaptureSession()
         {
             DomainLoadedUtc = DateTime.UtcNow;
+            Backend = Application.platform == RuntimePlatform.OSXEditor ? new XctraceBackend()
+                : Application.platform == RuntimePlatform.WindowsEditor ? new EtwBackend()
+                : (ICaptureBackend)null;
             Phase = (CapturePhase)SessionState.GetInt(k_PhaseKey, (int)CapturePhase.Idle);
             CaptureDirectory = SessionState.GetString(k_DirKey, null);
             Error = SessionState.GetString(k_ErrorKey, null);
@@ -67,46 +74,67 @@ namespace NativeProfiler
 
         public static string CapturesRoot => Path.GetFullPath(Path.Combine(Application.dataPath, "..", "Library", "NativeProfiler"));
         public static bool IsBusy => Phase == CapturePhase.Recording || Phase == CapturePhase.Exporting || Phase == CapturePhase.Parsing;
-        public static bool IsSupported => Application.platform == RuntimePlatform.OSXEditor;
+        public static bool IsSupported => Backend != null;
+        public static bool IsWindows => Backend is EtwBackend;
+
+        /// <summary>Recording requested but the recorder isn't sampling yet (Windows: waiting for the UAC prompt / WPR to start).</summary>
+        /// <summary>Capture folder that should receive Editor frame markers right now: recording this Editor and sampling has started.</summary>
+        public static string MarkerDirectory =>
+            Phase == CapturePhase.Recording && CaptureDirectory != null && SessionState.GetBool(k_TargetIsEditorKey, false) && Backend.HasRecordingStarted(CaptureDirectory)
+                ? CaptureDirectory
+                : null;
+
+        public static bool IsWaitingForRecorder => Phase == CapturePhase.Recording && CaptureDirectory != null && !Backend.HasRecordingStarted(CaptureDirectory);
+
+        public static bool DownloadSymbols
+        {
+            get => EditorPrefs.GetBool(k_DownloadSymbolsPref, true);
+            set => EditorPrefs.SetBool(k_DownloadSymbolsPref, value);
+        }
+
+        /// <summary>Symbol servers queried for missing PDBs, separated by ';'.</summary>
+        public static string SymbolServers
+        {
+            get => EditorPrefs.GetString(k_SymbolServersPref, SymbolServer.UnityServer + ";" + SymbolServer.MicrosoftServer);
+            set => EditorPrefs.SetString(k_SymbolServersPref, value);
+        }
 
         // ---------------------------------------------------------------------------------------
         // Public API
 
-        /// <param name="target">pid or process name accepted by `xctrace record --attach`.</param>
+        /// <param name="target">pid or process name.</param>
         /// <param name="timeLimitSeconds">0 = record until <see cref="StopRecording"/>.</param>
         public static void StartRecording(string target, float timeLimitSeconds)
         {
-            if (IsBusy)
+            if (IsBusy || Backend == null)
                 return;
             var dir = NewCaptureDirectory();
-            var trace = Path.Combine(dir, "capture.trace");
-
-            var sb = new StringBuilder();
-            sb.AppendLine("#!/bin/sh");
-            sb.AppendLine("cd \"$(dirname \"$0\")\"");
-            sb.AppendLine("XCTRACE=\"$(xcrun --find xctrace)\" || { echo 127 > record.exit; echo 127 > done; exit 1; }");
-            var limit = timeLimitSeconds > 0 ? $" --time-limit {Mathf.CeilToInt(timeLimitSeconds * 1000)}ms" : string.Empty;
-            sb.AppendLine($"\"$XCTRACE\" record --template 'Time Profiler' --attach {Quote(target)}{limit} --output capture.trace --no-prompt > record.log 2>&1");
-            sb.AppendLine("echo $? > record.exit");
-            AppendExport(sb);
-            RunScript(dir, sb.ToString(), trace);
+            BeginCapture(dir);
+            SessionState.SetBool(k_TargetIsEditorKey, target.Trim() == System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+            var error = Backend.StartRecording(dir, target, timeLimitSeconds, out var scriptPid);
+            SessionState.SetInt(k_ShellPidKey, scriptPid);
+            if (error != null)
+            {
+                Fail(error);
+                return;
+            }
             SetPhase(CapturePhase.Recording);
         }
 
-        /// <summary>Imports an existing .trace (made by xctrace or Instruments). Managed frames are only resolvable if a symbols cache sits next to it.</summary>
+        /// <summary>Imports an existing trace. Managed (Mono JIT) frames are only resolvable if a symbols cache sits next to it.</summary>
         public static void ImportTrace(string tracePath)
         {
-            if (IsBusy)
+            if (IsBusy || Backend == null)
                 return;
             var dir = NewCaptureDirectory();
-            var sb = new StringBuilder();
-            sb.AppendLine("#!/bin/sh");
-            sb.AppendLine("cd \"$(dirname \"$0\")\"");
-            sb.AppendLine("XCTRACE=\"$(xcrun --find xctrace)\" || { echo 127 > done; exit 1; }");
-            sb.AppendLine($"ln -s {Quote(tracePath)} capture.trace");
-            sb.AppendLine("echo 0 > record.exit");
-            AppendExport(sb);
-            RunScript(dir, sb.ToString(), tracePath);
+            BeginCapture(dir);
+            var error = Backend.ImportTrace(dir, tracePath, out var scriptPid);
+            SessionState.SetInt(k_ShellPidKey, scriptPid);
+            if (error != null)
+            {
+                Fail(error);
+                return;
+            }
             SetPhase(CapturePhase.Exporting);
         }
 
@@ -114,19 +142,25 @@ namespace NativeProfiler
         {
             if (Phase != CapturePhase.Recording)
                 return;
-            // xctrace finalizes the trace on SIGINT (same as Ctrl-C). It is the child of our shell script.
-            var shellPid = SessionState.GetInt(k_ShellPidKey, 0);
-            if (shellPid > 0)
-                RunAndWait("/usr/bin/pkill", $"-INT -P {shellPid}");
+            Backend.StopRecording(CaptureDirectory, SessionState.GetInt(k_ShellPidKey, 0));
         }
 
         public static void OpenCapture(string dir)
         {
-            if (IsBusy || !File.Exists(Path.Combine(dir, "time-profile.xml")))
+            if (IsBusy || !Backend.IsCaptureReady(dir))
                 return;
             CaptureDirectory = dir;
             SessionState.SetString(k_DirKey, dir);
             BeginParse(dir);
+        }
+
+        /// <summary>Windows: drops the cached native symbols of the current capture and resolves them again (e.g. after adding PDBs).</summary>
+        public static void Resymbolicate()
+        {
+            if (IsBusy || string.IsNullOrEmpty(CaptureDirectory))
+                return;
+            DbgHelpSymbolicator.DeleteCache(CaptureDirectory);
+            BeginParse(CaptureDirectory);
         }
 
         public static void Clear()
@@ -140,13 +174,6 @@ namespace NativeProfiler
         // ---------------------------------------------------------------------------------------
         // Pipeline
 
-        static void AppendExport(StringBuilder sb)
-        {
-            sb.AppendLine("\"$XCTRACE\" export --input capture.trace --toc --output toc.xml > export.log 2>&1 &&");
-            sb.AppendLine($"\"$XCTRACE\" export --input capture.trace --xpath '{k_TimeProfileXPath}' --output time-profile.xml >> export.log 2>&1");
-            sb.AppendLine("echo $? > done");
-        }
-
         static string NewCaptureDirectory()
         {
             var dir = Path.Combine(CapturesRoot, DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
@@ -154,11 +181,8 @@ namespace NativeProfiler
             return dir;
         }
 
-        static void RunScript(string dir, string script, string tracePath)
+        static void BeginCapture(string dir)
         {
-            var scriptPath = Path.Combine(dir, "run.sh");
-            File.WriteAllText(scriptPath, script.Replace("\r\n", "\n"));
-
             CaptureDirectory = dir;
             Error = null;
             Data = null;
@@ -166,15 +190,6 @@ namespace NativeProfiler
             SessionState.SetString(k_DirKey, dir);
             SessionState.SetString(k_RecordStartKey, RecordStartUtc.Ticks.ToString());
             SessionState.EraseString(k_ErrorKey);
-
-            var psi = new ProcessStartInfo("/bin/sh", Quote(scriptPath))
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = dir,
-            };
-            var process = Process.Start(psi);
-            SessionState.SetInt(k_ShellPidKey, process?.Id ?? 0);
         }
 
         static void Poll()
@@ -204,13 +219,24 @@ namespace NativeProfiler
                 return;
             }
 
+            // Elapsed time counts from when sampling actually began (the UAC prompt can take a while on Windows).
+            var started = Path.Combine(dir, "started");
+            if (Phase == CapturePhase.Recording && File.Exists(started))
+            {
+                var startUtc = File.GetLastWriteTimeUtc(started);
+                if (startUtc > RecordStartUtc)
+                {
+                    RecordStartUtc = startUtc;
+                    SessionState.SetString(k_RecordStartKey, RecordStartUtc.Ticks.ToString());
+                }
+            }
+
             if (Phase == CapturePhase.Recording && File.Exists(Path.Combine(dir, "record.exit")))
             {
                 var code = ReadExitCode(Path.Combine(dir, "record.exit"));
-                // xctrace exits non-zero when interrupted with SIGINT but still writes a valid trace.
-                if (code != 0 && !Directory.Exists(Path.Combine(dir, "capture.trace")))
+                if (!Backend.RecordSucceeded(dir, code))
                 {
-                    Fail("xctrace record failed:\n" + ReadTail(Path.Combine(dir, "record.log")));
+                    Fail($"{Backend.ToolName} record failed (exit {code}):\n" + ReadTail(Path.Combine(dir, "record.log")));
                     return;
                 }
                 SetPhase(CapturePhase.Exporting);
@@ -220,38 +246,36 @@ namespace NativeProfiler
             if (File.Exists(donePath))
             {
                 var code = ReadExitCode(donePath);
-                if (code != 0 || !File.Exists(Path.Combine(dir, "time-profile.xml")))
+                if (code != 0 || !Backend.IsCaptureReady(dir))
                 {
-                    Fail($"xctrace export failed (exit {code}):\n" + ReadTail(Path.Combine(dir, "export.log")) + ReadTail(Path.Combine(dir, "record.log")));
+                    Fail($"{Backend.ToolName} failed to produce the trace (exit {code}):\n" + ReadTail(Path.Combine(dir, "export.log")) + ReadTail(Path.Combine(dir, "record.log")));
                     return;
                 }
                 BeginParse(dir);
                 return;
             }
 
-            // Shell died without leaving the marker (killed, crashed...).
+            // Script died without leaving the marker (killed, crashed...).
             var shellPid = SessionState.GetInt(k_ShellPidKey, 0);
-            if (shellPid > 0 && !IsProcessAlive(shellPid) && !File.Exists(donePath))
+            if (shellPid > 0 && !Backend.IsScriptAlive(dir, shellPid) && !File.Exists(donePath))
                 Fail("Capture script exited unexpectedly:\n" + ReadTail(Path.Combine(dir, "record.log")));
         }
 
         static void BeginParse(string dir)
         {
-            if (string.IsNullOrEmpty(dir) || !File.Exists(Path.Combine(dir, "time-profile.xml")))
+            if (Backend == null || string.IsNullOrEmpty(dir) || !Backend.IsCaptureReady(dir))
             {
                 SetPhase(CapturePhase.Idle);
                 return;
             }
             SetPhase(CapturePhase.Parsing);
-            s_ParseTask = Task.Run(() =>
-            {
-                var data = new ProfileData { CaptureDirectory = dir, TracePath = Path.Combine(dir, "capture.trace") };
-                var toc = Path.Combine(dir, "toc.xml");
-                if (File.Exists(toc))
-                    XctraceParser.ParseToc(toc, data);
-                XctraceParser.ParseTimeProfile(Path.Combine(dir, "time-profile.xml"), data);
-                return data;
-            });
+            var settings = new ParseSettings { DownloadSymbols = DownloadSymbols };
+            foreach (var server in SymbolServers.Split(';'))
+                if (!string.IsNullOrWhiteSpace(server))
+                    settings.SymbolServers.Add(server.Trim());
+            s_ParseStatus = null;
+            var backend = Backend;
+            s_ParseTask = Task.Run(() => backend.Parse(dir, settings, status => s_ParseStatus = status));
         }
 
         static void PollParse()
@@ -268,7 +292,7 @@ namespace NativeProfiler
             s_ParseTask = null;
             if (task.IsFaulted)
             {
-                Fail("Failed to parse xctrace export: " + task.Exception?.GetBaseException().Message);
+                Fail($"Failed to load the {Backend.ToolName} capture: " + task.Exception?.GetBaseException().Message);
                 return;
             }
 
@@ -281,6 +305,15 @@ namespace NativeProfiler
             {
                 Debug.LogException(e);
                 data.SymbolicationNote = "Symbolication failed: " + e.Message;
+            }
+            try
+            {
+                // After managed symbolication: the sync pulse is found by its C# name.
+                FrameMarkers.Apply(data);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
             }
             Data = data;
             SetPhase(CapturePhase.Ready);
@@ -298,6 +331,12 @@ namespace NativeProfiler
 
         static void Fail(string message)
         {
+            // Don't leave a recorder running in the background (it would also clash with the next capture).
+            if (Phase == CapturePhase.Recording && Backend != null && !string.IsNullOrEmpty(CaptureDirectory) && Directory.Exists(CaptureDirectory))
+            {
+                try { Backend.StopRecording(CaptureDirectory, SessionState.GetInt(k_ShellPidKey, 0)); }
+                catch (IOException) { }
+            }
             Error = message;
             SessionState.SetString(k_ErrorKey, message);
             Debug.LogError("[NativeProfiler] " + message);
@@ -314,44 +353,15 @@ namespace NativeProfiler
         {
             if (!File.Exists(path))
                 return string.Empty;
-            var text = File.ReadAllText(path);
-            return text.Length > maxChars ? text.Substring(text.Length - maxChars) : text;
-        }
-
-        internal static string Quote(string s) => "'" + s.Replace("'", "'\\''") + "'";
-
-        [DllImport("/usr/lib/libSystem.B.dylib")] static extern int kill(int pid, int sig);
-
-        static bool IsProcessAlive(int pid) => kill(pid, 0) == 0;
-
-        internal static string RunAndWait(string exe, string args)
-        {
-            var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-            using (var p = Process.Start(psi))
+            try
             {
-                var output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(5000);
-                return output;
+                var text = File.ReadAllText(path);
+                return text.Length > maxChars ? text.Substring(text.Length - maxChars) : text;
             }
-        }
-
-        public static List<(int pid, string name)> ListGuiProcesses()
-        {
-            var result = new List<(int, string)>();
-            var output = RunAndWait("/bin/ps", "-axo pid=,comm=");
-            foreach (var line in output.Split('\n'))
+            catch (IOException)
             {
-                var trimmed = line.Trim();
-                var space = trimmed.IndexOf(' ');
-                if (space <= 0 || !int.TryParse(trimmed.Substring(0, space), out var pid))
-                    continue;
-                var path = trimmed.Substring(space + 1).Trim();
-                if (!path.Contains(".app/Contents/MacOS/"))
-                    continue;
-                result.Add((pid, Path.GetFileName(path)));
+                return string.Empty;
             }
-            result.Sort((a, b) => string.Compare(a.Item2, b.Item2, StringComparison.OrdinalIgnoreCase));
-            return result;
         }
     }
 }

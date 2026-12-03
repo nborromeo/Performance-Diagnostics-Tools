@@ -1,7 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 
 namespace NativeProfiler
 {
@@ -9,13 +11,15 @@ namespace NativeProfiler
     /// Maps raw instruction pointers to managed method names by asking the Mono runtime that is
     /// running this Editor (mono_jit_info_table_find). Only valid for addresses sampled from this
     /// very process, while the domain that JIT-compiled them is still alive. Main thread only.
+    /// The Mono exports are found with dlsym on macOS and GetProcAddress on the Mono DLL on Windows.
     /// </summary>
     internal static class MonoSymbolResolver
     {
         const string LibSystem = "/usr/lib/libSystem.B.dylib";
         static readonly IntPtr RTLD_DEFAULT = new IntPtr(-2);
 
-        [DllImport(LibSystem)] static extern IntPtr dlsym(IntPtr handle, string symbol);
+        [DllImport(LibSystem, EntryPoint = "dlsym")] static extern IntPtr dlsym(IntPtr handle, string symbol);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr GetDomainFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr JitInfoFindFn(IntPtr domain, IntPtr address);
@@ -25,6 +29,7 @@ namespace NativeProfiler
 
         static bool s_Initialized;
         static bool s_Available;
+        static IntPtr s_MonoModule;
         static GetDomainFn s_DomainGet, s_RootDomain;
         static JitInfoFindFn s_JitInfoFind;
         static PtrToPtrFn s_JitInfoGetMethod, s_MethodGetClass, s_ClassGetImage, s_ImageGetName;
@@ -44,10 +49,17 @@ namespace NativeProfiler
         static void Initialize()
         {
             s_Initialized = true;
-            if (Application.platform != RuntimePlatform.OSXEditor)
+            var platform = Application.platform;
+            if (platform != RuntimePlatform.OSXEditor && platform != RuntimePlatform.WindowsEditor)
                 return;
             try
             {
+                if (platform == RuntimePlatform.WindowsEditor)
+                {
+                    s_MonoModule = FindWindowsMonoModule();
+                    if (s_MonoModule == IntPtr.Zero)
+                        return;
+                }
                 s_DomainGet = Load<GetDomainFn>("mono_domain_get");
                 s_RootDomain = Load<GetDomainFn>("mono_get_root_domain");
                 s_JitInfoFind = Load<JitInfoFindFn>("mono_jit_info_table_find");
@@ -67,9 +79,22 @@ namespace NativeProfiler
             }
         }
 
+        /// <summary>The Editor's Mono runtime DLL (mono-2.0-bdwgc.dll in Unity 6), found by its exports rather than its name.</summary>
+        static IntPtr FindWindowsMonoModule()
+        {
+            foreach (ProcessModule module in Process.GetCurrentProcess().Modules)
+            {
+                if (!module.ModuleName.StartsWith("mono", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (GetProcAddress(module.BaseAddress, "mono_jit_info_table_find") != IntPtr.Zero)
+                    return module.BaseAddress;
+            }
+            return IntPtr.Zero;
+        }
+
         static T Load<T>(string symbol) where T : Delegate
         {
-            var ptr = dlsym(RTLD_DEFAULT, symbol);
+            var ptr = s_MonoModule != IntPtr.Zero ? GetProcAddress(s_MonoModule, symbol) : dlsym(RTLD_DEFAULT, symbol);
             return ptr == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer<T>(ptr);
         }
 
