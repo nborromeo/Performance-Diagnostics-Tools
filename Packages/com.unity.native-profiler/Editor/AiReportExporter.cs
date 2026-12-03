@@ -196,7 +196,8 @@ namespace NativeProfiler
             {
                 if (!CallTree.PassesFilter(s, o))
                     continue;
-                CallTree.FillStack(data, s, o.ManagedOnly, stack, staleId, nativeOnlyId);
+                if (!CallTree.FillStack(data, s, o.ManagedOnly, stack, staleId, nativeOnlyId, o.Hide))
+                    continue;
                 if (stack.Count == 0)
                     continue;
                 Get(stack[stack.Count - 1]).SelfNs += s.WeightNs;
@@ -274,7 +275,8 @@ namespace NativeProfiler
             {
                 if (!CallTree.PassesFilter(s, o))
                     continue;
-                CallTree.FillStack(data, s, o.ManagedOnly, stack, staleId, nativeOnlyId);
+                if (!CallTree.FillStack(data, s, o.ManagedOnly, stack, staleId, nativeOnlyId, o.Hide))
+                    continue;
                 if (stack.Count == 0 || !roots.TryGetValue(stack[stack.Count - 1], out var node))
                     continue;
                 node.TotalNs += s.WeightNs;

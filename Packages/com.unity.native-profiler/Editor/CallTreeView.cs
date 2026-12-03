@@ -89,6 +89,76 @@ namespace NativeProfiler
         }
 
         public CallTree Tree => m_Tree;
+        public ProfileData Data => m_Data;
+
+        /// <summary>Expanded and selected rows as function-id paths from the root, which survive a tree rebuild.</summary>
+        public sealed class Expansion
+        {
+            public readonly List<int[]> Expanded = new List<int[]>();
+            public int[] Selected;
+        }
+
+        public Expansion CaptureExpansion()
+        {
+            var result = new Expansion();
+            if (m_Tree == null)
+                return result;
+            foreach (var id in state.expandedIDs)
+            {
+                var path = PathOf(m_Tree.Find(id));
+                if (path != null)
+                    result.Expanded.Add(path);
+            }
+            var selection = GetSelection();
+            if (selection.Count > 0)
+                result.Selected = PathOf(m_Tree.Find(selection[0]));
+            return result;
+        }
+
+        public void RestoreExpansion(Expansion expansion)
+        {
+            var expanded = new List<int>();
+            foreach (var path in expansion.Expanded)
+            {
+                var node = Resolve(path);
+                if (node != null)
+                    expanded.Add(node.Id);
+            }
+            SetExpanded(expanded);
+            var selected = expansion.Selected != null ? Resolve(expansion.Selected) : null;
+            if (selected != null)
+                SetSelection(new[] { selected.Id }, TreeViewSelectionOptions.RevealAndFrame);
+        }
+
+        static int[] PathOf(CallNode node)
+        {
+            if (node == null)
+                return null;
+            var path = new List<int>();
+            for (var n = node; n != null && n.Id != 0; n = n.Parent)
+                path.Add(n.FunctionId);
+            path.Reverse();
+            return path.ToArray();
+        }
+
+        /// <summary>
+        /// Walks a function-id path in the current tree. Functions that are no longer on the path (just hidden)
+        /// are skipped, so the walk continues from their caller. Returns the deepest node reached, null if none.
+        /// </summary>
+        CallNode Resolve(int[] path)
+        {
+            CallNode node = m_Tree.Root, last = null;
+            foreach (var fn in path)
+            {
+                if (!node.HasChildren)
+                    break;
+                var next = node.Children.Find(c => c.FunctionId == fn);
+                if (next == null)
+                    continue;
+                node = last = next;
+            }
+            return last;
+        }
 
         public void SetTree(ProfileData data, CallTree tree, bool expandHeaviest)
         {
@@ -343,6 +413,51 @@ namespace NativeProfiler
             var node = m_Tree?.Find(id);
             if (node != null)
                 FunctionDoubleClicked?.Invoke(m_Data.Functions[node.FunctionId]);
+        }
+
+        /// <summary>Raised by the context menu's "Manage Hidden…" item.</summary>
+        public Action ManageHiddenRequested;
+
+        protected override void ContextClickedItem(int id)
+        {
+            var node = m_Tree?.Find(id);
+            if (node == null)
+                return;
+            var fn = m_Data.Functions[node.FunctionId];
+            var menu = new GenericMenu();
+            if (fn.Kind == FunctionKind.Synthetic)
+            {
+                menu.AddDisabledItem(new GUIContent("Grouping rows can't be hidden"));
+            }
+            else
+            {
+                var name = MenuText(fn.Name, 70);
+                menu.AddItem(new GUIContent($"Hide \"{name}\""), false, () =>
+                    HideRules.Add(new HideRule { function = fn.Name, module = fn.Module, mode = HideMode.Frame }));
+                menu.AddItem(new GUIContent($"Hide \"{name}\" and Everything It Calls"), false, () =>
+                    HideRules.Add(new HideRule { function = fn.Name, module = fn.Module, mode = HideMode.Subtree }));
+                if (!string.IsNullOrEmpty(fn.Module))
+                {
+                    var module = MenuText(fn.Module, 50);
+                    menu.AddItem(new GUIContent($"Hide All Frames of Module \"{module}\""), false, () =>
+                        HideRules.Add(new HideRule { module = fn.Module, wholeModule = true, mode = HideMode.Frame }));
+                    menu.AddItem(new GUIContent($"Hide Module \"{module}\" and Everything It Calls"), false, () =>
+                        HideRules.Add(new HideRule { module = fn.Module, wholeModule = true, mode = HideMode.Subtree }));
+                }
+            }
+            menu.AddSeparator("");
+            menu.AddItem(new GUIContent("Copy Function Name"), false, () => EditorGUIUtility.systemCopyBuffer = fn.Name);
+            menu.AddItem(new GUIContent("Manage Hidden…"), false, () => ManageHiddenRequested?.Invoke());
+            menu.ShowAsContext();
+            Event.current?.Use();
+        }
+
+        /// <summary>GenericMenu treats '/' as a submenu separator and '&' as a mnemonic: make names safe and short.</summary>
+        static string MenuText(string s, int max)
+        {
+            if (s.Length > max)
+                s = s.Substring(0, max - 1) + "…";
+            return s.Replace('/', '∕').Replace("&", "&&");
         }
 
         protected override void SearchChanged(string newSearch)

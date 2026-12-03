@@ -46,7 +46,12 @@ namespace NativeProfiler
             if (MultiColumnHeaderState.CanOverwriteSerializedFields(m_HeaderState, header))
                 MultiColumnHeaderState.OverwriteSerializedFields(m_HeaderState, header);
             m_HeaderState = header;
-            m_TreeView = new CallTreeView(m_TreeState, new CallTreeView.Header(header)) { FunctionDoubleClicked = OpenSource };
+            m_TreeView = new CallTreeView(m_TreeState, new CallTreeView.Header(header))
+            {
+                FunctionDoubleClicked = OpenSource,
+                ManageHiddenRequested = () => ShowHiddenPopup(new Rect(position.width - 300, 40, 1, 1)),
+            };
+            HideRules.Changed += OnHideRulesChanged;
             m_SearchField = new SearchField();
             m_SearchField.downOrUpArrowKeyPressed += m_TreeView.SetFocusAndEnsureSelectedItem;
             CaptureSession.Changed += OnSessionChanged;
@@ -54,7 +59,11 @@ namespace NativeProfiler
             m_TreeDirty = true;
         }
 
-        void OnDisable() => CaptureSession.Changed -= OnSessionChanged;
+        void OnDisable()
+        {
+            CaptureSession.Changed -= OnSessionChanged;
+            HideRules.Changed -= OnHideRulesChanged;
+        }
 
         void OnSessionChanged()
         {
@@ -247,6 +256,13 @@ namespace NativeProfiler
                 if (GUILayout.Button("Collapse", EditorStyles.toolbarButton, GUILayout.Width(60)))
                     m_TreeView.CollapseAll();
 
+                var enabledHidden = HideRules.EnabledCount;
+                var hiddenLabel = new GUIContent(enabledHidden > 0 ? $"Hidden ({enabledHidden})" : "Hidden",
+                    "Functions and modules hidden from the call stacks. Right-click a row in the tree to hide it.");
+                var hiddenRect = GUILayoutUtility.GetRect(hiddenLabel, EditorStyles.toolbarDropDown, GUILayout.Width(80));
+                if (EditorGUI.DropdownButton(hiddenRect, hiddenLabel, FocusType.Passive, EditorStyles.toolbarDropDown))
+                    ShowHiddenPopup(hiddenRect);
+
                 if (data.FrameCount > 0)
                 {
                     GUILayout.Space(8);
@@ -382,9 +398,17 @@ namespace NativeProfiler
         void RebuildTree(ProfileData data)
         {
             m_TreeDirty = false;
+            // Hiding / unhiding keeps the user's place: re-expand the same call paths in the new tree.
+            var keepExpansion = m_KeepExpansion && ReferenceEquals(data, m_TreeView.Data);
+            m_KeepExpansion = false;
+            var expansion = keepExpansion ? m_TreeView.CaptureExpansion() : null;
             var tree = CallTree.Build(data, CurrentOptions());
-            m_TreeView.SetTree(data, tree, expandHeaviest: !m_Inverted);
+            m_TreeView.SetTree(data, tree, expandHeaviest: !m_Inverted && expansion == null);
+            if (expansion != null)
+                m_TreeView.RestoreExpansion(expansion);
         }
+
+        bool m_KeepExpansion;
 
         CallTreeOptions CurrentOptions() => new CallTreeOptions
         {
@@ -393,7 +417,34 @@ namespace NativeProfiler
             Thread = m_ThreadSelection,
             MinTimeNs = m_SelMax > 0 ? m_SelMin : 0,
             MaxTimeNs = m_SelMax > 0 ? m_SelMax : 0,
+            Hide = CurrentHideFilter(),
         };
+
+        // Hide rules compiled for the shown capture; recompiled only when the rules or the capture change.
+        HideFilter m_HideFilter;
+        ProfileData m_HideFilterData;
+        int m_HideFilterVersion = -1;
+
+        HideFilter CurrentHideFilter()
+        {
+            var data = CaptureSession.Data;
+            if (!ReferenceEquals(data, m_HideFilterData) || m_HideFilterVersion != HideRules.Version)
+            {
+                m_HideFilterData = data;
+                m_HideFilterVersion = HideRules.Version;
+                m_HideFilter = data != null ? HideFilter.Compile(data, HideRules.Rules) : null;
+            }
+            return m_HideFilter;
+        }
+
+        void OnHideRulesChanged()
+        {
+            m_TreeDirty = true;
+            m_KeepExpansion = true;
+            Repaint();
+        }
+
+        void ShowHiddenPopup(Rect activator) => PopupWindow.Show(activator, new HiddenRulesPopup());
 
         void DrawFooter(ProfileData data)
         {
@@ -401,7 +452,8 @@ namespace NativeProfiler
             using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
                 var resolved = data.JitFramesTotal > 0 ? $"  |  managed frames resolved: {data.JitFramesResolved}/{data.JitFramesTotal}" : "";
-                GUILayout.Label($"{data.TargetName} ({data.TargetPid})  |  {tree?.SampleCount ?? 0} samples, {(tree?.TotalNs ?? 0) / 1e6:0.0} ms{resolved}", EditorStyles.miniLabel);
+                var hidden = tree != null && tree.HiddenNs > 0 ? $"  |  {tree.HiddenNs / 1e6:0.0} ms hidden" : "";
+                GUILayout.Label($"{data.TargetName} ({data.TargetPid})  |  {tree?.SampleCount ?? 0} samples, {(tree?.TotalNs ?? 0) / 1e6:0.0} ms{hidden}{resolved}", EditorStyles.miniLabel);
                 GUILayout.FlexibleSpace();
                 if (!string.IsNullOrEmpty(data.SymbolicationNote))
                     GUILayout.Label(new GUIContent(data.SymbolicationNote, data.SymbolicationNote), EditorStyles.miniLabel, GUILayout.MaxWidth(position.width * 0.5f));

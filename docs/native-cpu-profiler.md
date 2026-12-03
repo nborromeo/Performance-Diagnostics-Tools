@@ -81,7 +81,21 @@ Frame boundaries come from:
 | **Managed only** | Hides native frames, keeping only managed frames plus the first native function called from managed code (usually the engine binding / icall where the time goes). Stacks with no managed frames are grouped under **[native only — no managed frames]** |
 | **Expand Heaviest** | Expands the path down the heaviest children while they still account for a large share of their parent's time |
 | **Collapse** | Collapses the whole tree |
+| **Hidden (N)** | Opens the list of hidden call stack entries (see below). N is how many are enabled |
 | **Search** | Flat list of every node whose function name matches, sorted by total time. Clearing the search reveals the selected node in the tree |
+
+**Hiding call stack entries** — right-click a row in the call tree to hide it:
+
+| Menu item | Effect |
+|--------|---------|
+| **Hide "function"** | Removes the function from every stack; its time is charged to its caller. Useful for wrappers, trampolines, `mono_runtime_invoke` and the like |
+| **Hide "function" and Everything It Calls** | Drops every sample whose stack goes through the function, so it and its whole subtree disappear and the totals shrink accordingly |
+| **Hide All Frames of Module "X"** | Same as the first item for every function of a binary or assembly (e.g. `ntoskrnl.exe` to fold kernel frames into the calling user code) |
+| **Hide Module "X" and Everything It Calls** | Drops every sample going through the module |
+
+The **Hidden** toolbar button lists the entries: the checkbox enables / disables each one, the dropdown switches it between *Frame* and *Subtree*, and **✕** removes it from the list (plus **Enable All / Disable All / Clear**). The list is saved per user and applies to every capture; rules that match nothing in the current capture are ignored. Hidden entries also apply to **Search**, **Export Folded…** and **Export for AI…**. When samples are dropped, the footer shows how much time is hidden. Toggling an entry keeps the tree's expanded rows and selection.
+
+Hiding is cheap: rules are compiled into one lookup per function, and the tree is built per distinct call chain rather than per sample (bottom-up views of a 20k-sample capture rebuild in ~0.3 s, top-down in well under 0.1 s).
 
 **Call tree columns:**
 
